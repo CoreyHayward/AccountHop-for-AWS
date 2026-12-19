@@ -58,9 +58,19 @@ Import again to refresh portal names. Your custom names, keyword rules, role ove
 
 Browsing history can suggest an account, but suggestions always ask you to choose. Only an explicit account ID in the URL or an unambiguous keyword rule triggers automatic switching.
 
+## AWS sign-in and CLI requests
+
+On an AWS sign-in page, open the AccountHop toolbar popup and choose an account. AccountHop opens your configured portal in a separate tab and leaves the sign-in page alone.
+
+With **Use default account** selected, AccountHop can also handle an AWS CLI `aws login --remote` request on the regional authorization, session chooser, or OAuth page, or on the matching global AWS sign-in form. It opens your default account through SSO when the form matches the original regional request. When the console loads, it returns to the original CLI URL once. Check the account and approve only requests you initiated. AccountHop never approves a request or reads the resulting code.
+
+This automatic return keeps the original URL in worker memory for up to five minutes. It is never written to storage or sent to the portal. Navigating away or losing the worker cancels the return. If the browser suspended the worker during MFA, reopen the original CLI link after SSO. Generate a fresh request if it expired.
+
+You can also select an account manually in the popup while the CLI request is open. This reloads the current authorization page once after the console loads on browsers supporting Chrome 106+ document IDs. The manual return stores only tab and document IDs and a deadline in session storage. Standard `aws sso login` uses its own flow and is unaffected.
+
 ## Privacy
 
-Settings, accounts, and browsing context stay in local Chrome storage. AccountHop sends your chosen account ID, role, and console destination to your configured AWS access portal when you switch. It sends no analytics and loads no remote images. It uses AWS domain permissions and temporary access to the current tab when you open the popup; it does not request the broad `tabs` permission.
+Settings, accounts, and browsing context stay in local Chrome storage. AccountHop sends your chosen account ID, role, and console destination to your configured AWS access portal when you switch. It sends no analytics and loads no remote images. Allow access to `https://*.signin.aws.amazon.com/*` when updating so browsers such as Search can report CLI navigations. No content script runs on sign-in pages. It uses AWS domain permissions and temporary access to the current tab when you open the popup; it does not request the broad `tabs` permission.
 
 ## Support
 

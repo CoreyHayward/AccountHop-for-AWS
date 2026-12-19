@@ -144,8 +144,28 @@ async function handleRedirectWithAccount(message, sender) {
     throw new Error('Choose a valid AWS account and console URL.');
   const extensionPage = !sender.tab || sender.url?.startsWith(chrome.runtime.getURL(''));
   if (message.newTab && extensionPage) {
+    const source = message.resumeCli
+      ? await chrome.webNavigation.getFrame({ tabId: message.tabId, frameId: 0 })
+      : null;
+    if (message.resumeCli && AWSAutoLogin.signInKind(source?.url) !== 'cli')
+      throw new Error('The CLI request changed. Reopen AccountHop on the authorization page.');
     const tab = await chrome.tabs.create({ url: 'about:blank' });
-    await redirectTab(settings, tab.id, url, accountId, roleName);
+    // Document IDs survive worker restarts and avoid storing OAuth parameters.
+    if (source?.documentId) {
+      await chrome.storage.session.set({
+        [returnKey(tab.id)]: {
+          tabId: message.tabId,
+          documentId: source.documentId,
+          expires: Date.now() + LOOP_TTL_MS,
+        },
+      });
+    }
+    try {
+      await redirectTab(settings, tab.id, url, accountId, roleName);
+    } catch (error) {
+      await chrome.storage.session.remove(returnKey(tab.id));
+      throw error;
+    }
   } else {
     const tabId = extensionPage ? message.tabId : sender.tab.id;
     if (!Number.isInteger(tabId) || tabId < 0)
@@ -243,6 +263,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   latestNavigations.delete(tabId);
+  cliRequests.delete(tabId);
   Promise.resolve()
     .then(async () => {
       await hydratedPromise;
@@ -252,7 +273,140 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       await Promise.all([
         saveRedirectLog(redirectLog),
         chrome.storage.session.remove(promptKey(tabId)),
+        chrome.storage.session.remove(returnKey(tabId)),
       ]);
     })
     .catch((error) => console.error('[AccountHop] Tab cleanup failed:', error));
 });
+
+function returnKey(tabId) {
+  return `cliReturn:${tabId}`;
+}
+
+async function resumeCli({ tabId, frameId, url }) {
+  if (frameId !== 0 || !isAwsConsoleUrl(url)) return;
+  for (const [sourceId, request] of cliRequests) {
+    if (request.portalTab !== tabId) continue;
+    delete request.portalTab;
+    const settings = await getSettings();
+    if (
+      settings.enabled &&
+      isConfigured(settings) &&
+      settings.fallbackBehavior === 'default' &&
+      cliRequests.get(sourceId) === request &&
+      request.expires > Date.now()
+    ) {
+      const active = (await chrome.tabs.get(tabId)).active;
+      if (cliRequests.get(sourceId) === request)
+        await chrome.tabs.update(sourceId, {
+          url: request.url.href,
+          ...(active ? { active: true } : {}),
+        });
+    }
+    return;
+  }
+  const key = returnKey(tabId);
+  const pending = (await chrome.storage.session.get(key))[key];
+  if (!pending) return;
+  await chrome.storage.session.remove(key);
+  const settings = await getSettings();
+  if (!settings.enabled || !isConfigured(settings) || pending.expires <= Date.now()) return;
+  const source = await chrome.webNavigation.getFrame({ tabId: pending.tabId, frameId: 0 });
+  if (source?.documentId !== pending.documentId || AWSAutoLogin.signInKind(source.url) !== 'cli')
+    return;
+  await chrome.tabs.reload(pending.tabId);
+  if ((await chrome.tabs.get(tabId)).active)
+    await chrome.tabs.update(pending.tabId, { active: true });
+}
+
+chrome.webNavigation.onCompleted.addListener(
+  (details) =>
+    resumeCli(details).catch(() => {
+      // Either tab may have closed while the user was signing in.
+    }),
+  { url: [{ hostEquals: 'console.aws.amazon.com' }, { hostSuffix: '.console.aws.amazon.com' }] },
+);
+
+// AWS can redirect through /v1/sessions and /oauth before showing the global
+// sign-in page. Keep the original URL in worker memory only, never in the
+// redirect log or the portal URL. Losing the worker cancels automatic replay.
+const cliRequests = new Map();
+
+function matchesRequest(request, url) {
+  if (!request || request.expires <= Date.now() || AWSAutoLogin.signInKind(url) !== 'cli')
+    return false;
+  const params = new URL(url).searchParams;
+  return ['state', 'code_challenge', 'redirect_uri'].every(
+    (key) => params.get(key) && params.get(key) === request.url.searchParams.get(key),
+  );
+}
+
+const regionalCliPaths = ['/v1/authorize', '/v1/sessions', '/oauth'];
+
+function rememberCli(tabId, url) {
+  if (AWSAutoLogin.signInKind(url) !== 'cli') return;
+  const start = new URL(url);
+  if (!regionalCliPaths.includes(start.pathname)) return;
+  const pending = { url: start, expires: Date.now() + LOOP_TTL_MS };
+  if (!matchesRequest(pending, url)) return;
+  cliRequests.set(tabId, pending);
+  setTimeout(() => {
+    if (cliRequests.get(tabId) === pending) cliRequests.delete(tabId);
+  }, LOOP_TTL_MS);
+  return pending;
+}
+
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+  if (frameId !== 0) return;
+  const request = cliRequests.get(tabId);
+  if (matchesRequest(request, url)) return;
+  cliRequests.delete(tabId);
+  if (url.startsWith('https://') && url.includes('.signin.aws.amazon.com/'))
+    rememberCli(tabId, url);
+});
+
+async function openCliPortal({ tabId, frameId, url }) {
+  if (frameId !== 0) return;
+  // WebKit can report the initial URL on completion after a redirect.
+  // Never synthesize an authorization URL from the global sign-in form.
+  const request = cliRequests.get(tabId) ?? rememberCli(tabId, url);
+  if (!matchesRequest(request, url) || request.started) return;
+  const settings = await getSettings();
+  const id = settings.defaultAccountId;
+  if (
+    !settings.enabled ||
+    !isConfigured(settings) ||
+    settings.fallbackBehavior !== 'default' ||
+    !isValidAccountId(id)
+  )
+    return;
+  const roles = new Set(
+    settings.accountMappings
+      .filter((m) => m.accountId === id)
+      .map((m) => m.roleName || settings.roleName),
+  );
+  if (roles.size > 1 || request.started || cliRequests.get(tabId) !== request) return;
+  request.started = true;
+  const tab = await chrome.tabs.create({ url: 'about:blank' });
+  request.portalTab = tab.id;
+  try {
+    await redirectTab(settings, tab.id, 'https://console.aws.amazon.com/', id, [...roles][0]);
+  } catch (error) {
+    delete request.portalTab;
+    throw error;
+  }
+}
+
+chrome.webNavigation.onCompleted.addListener(
+  (details) =>
+    openCliPortal(details).catch(() => console.warn('[AccountHop] Could not open CLI portal.')),
+  {
+    url: [
+      { hostEquals: 'signin.aws.amazon.com', pathEquals: '/signin' },
+      ...regionalCliPaths.map((pathEquals) => ({
+        hostSuffix: '.signin.aws.amazon.com',
+        pathEquals,
+      })),
+    ],
+  },
+);

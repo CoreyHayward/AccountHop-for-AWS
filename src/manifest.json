@@ -5,6 +5,7 @@
   "description": "Automatically redirects AWS console URLs through your company's AWS access portal to open resources in the correct account context.",
   "permissions": ["webNavigation", "storage", "activeTab"],
   "host_permissions": [
+    "https://*.signin.aws.amazon.com/*",
     "https://*.console.aws.amazon.com/*",
     "https://console.aws.amazon.com/*",
     "https://*.awsapps.com/*"

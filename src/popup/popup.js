@@ -3,6 +3,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     AWSAutoLogin;
   const el = (id) => document.getElementById(id);
   let tab;
+  let signIn;
   let settings;
   let busy = false;
   let allAccounts = [];
@@ -72,6 +73,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         type: MESSAGES.REDIRECT_WITH_ACCOUNT,
         tabId: tab?.id,
         newTab: !consolePage,
+        resumeCli: signIn === 'cli',
         url: consolePage ? tab.url : 'https://console.aws.amazon.com/',
         accountId: account.accountId,
         roleName: account.roleName,
@@ -147,7 +149,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   try {
     [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const response = await request({ type: MESSAGES.GET_DETECTION, url: tab?.url || '' });
+    signIn = AWSAutoLogin.signInKind(tab?.url);
+    const response = await request({
+      type: MESSAGES.GET_DETECTION,
+      url: isAwsConsoleUrl(tab?.url) ? tab.url : '',
+    });
     settings = response.settings;
     allAccounts = getAccountChoices(settings.accountMappings);
     if (isAwsConsoleUrl(tab?.url)) {
@@ -190,6 +196,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       : 'Accounts open in a new tab.';
     el('portalDisplay').textContent = settings.portalUrl;
     el('manualRole').textContent = `Uses the ${settings.roleName} role.`;
+    if (signIn) {
+      el('accountHeading').textContent = 'Sign in with your AWS portal';
+      el('pageContext').textContent =
+        signIn === 'cli'
+          ? 'Choose an account to open SSO in a new tab. When the console loads, AccountHop reloads this CLI request once for you to review.'
+          : 'Choose an account to open the console in a new tab. This sign-in page stays open.';
+    }
     const { detection } = response;
     if (detection.accountId) {
       el('detection').hidden = false;

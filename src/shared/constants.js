@@ -125,3 +125,34 @@ AWSAutoLogin.getAccountChoices = function (mappings) {
       return true;
     });
 };
+
+// Classify locally. Sign-in query strings must never enter account detection or portal URLs.
+AWSAutoLogin.signInKind = function (value) {
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== 'https:' ||
+      url.port ||
+      url.username ||
+      url.password ||
+      !/^(?:[a-z0-9-]+\.)?signin\.aws\.amazon\.com$/.test(url.hostname)
+    )
+      return null;
+    const params = url.searchParams;
+    const landing = url.hostname === 'signin.aws.amazon.com' && url.pathname === '/signin';
+    const region = params.get('oauth_region');
+    const callbackOrigin = landing ? `https://${region}.signin.aws.amazon.com` : url.origin;
+    if (
+      (landing
+        ? /^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region)
+        : ['/v1/authorize', '/v1/sessions', '/oauth'].includes(url.pathname)) &&
+      params.get('client_id') === 'arn:aws:signin:::devtools/cross-device' &&
+      (params.get('response_type') === 'code' || (landing && !params.has('response_type'))) &&
+      params.get('redirect_uri') === callbackOrigin + '/v1/sessions/confirmation'
+    )
+      return 'cli';
+    return ['/', '/signin', '/signin/'].includes(url.pathname) ? 'signin' : null;
+  } catch {
+    return null;
+  }
+};

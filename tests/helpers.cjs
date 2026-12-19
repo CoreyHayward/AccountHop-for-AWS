@@ -53,7 +53,7 @@ function load({
   }
   const chrome = {
     storage: { local: area(localData, 'local'), session: area(sessionData, 'session'), onChanged },
-    webNavigation: { onBeforeNavigate: event() },
+    webNavigation: { onBeforeNavigate: event(), onCompleted: event() },
     tabs: {
       onRemoved: event(),
       update: async (tabId, options) => {
@@ -73,6 +73,7 @@ function load({
     chrome,
     URL,
     URLSearchParams,
+    setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
     console: { error: (...args) => errors.push(args) },
     Date,
   });

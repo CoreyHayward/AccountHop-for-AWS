@@ -158,3 +158,133 @@ test('default fallback keeps an unambiguous role override after reordering', asy
     assert.equal(params.get('role_name'), 'ReadOnly');
   }
 });
+
+const signin = 'https://us-east-1.signin.aws.amazon.com';
+const cliUrl =
+  signin +
+  '/v1/authorize?' +
+  new URLSearchParams({
+    client_id: 'arn:aws:signin:::devtools/cross-device',
+    response_type: 'code',
+    redirect_uri: signin + '/v1/sessions/confirmation',
+    state: 'private-state',
+  });
+
+test('only AWS cross-device authorization with a matching callback can resume', () => {
+  const { signInKind } = harness().api;
+  assert.equal(signInKind(cliUrl), 'cli');
+  assert.equal(signInKind('https://signin.aws.amazon.com/signin?redirect=example'), 'signin');
+  for (const other of [
+    cliUrl.replace('https:', 'http:'),
+    cliUrl.replace('amazon.com', 'amazon.com.example.org'),
+    cliUrl.replace('cross-device', 'another-client'),
+    cliUrl.replace('confirmation', 'elsewhere'),
+    cliUrl.replace('response_type=code', 'response_type=token'),
+    cliUrl.replace('us-east-1', 'eu-west-1'),
+  ])
+    assert.equal(signInKind(other), null);
+});
+
+test('return is bound to the portal tab and original document, even across restarts', async () => {
+  const h = harness();
+  const source = { url: cliUrl, documentId: 'original' };
+  h.chrome.webNavigation.getFrame = async () => source;
+  assert.ok((await redirect(h, { newTab: true, resumeCli: true })).success);
+  assert.ok(!JSON.stringify(h.writes).includes('private-state'));
+  for (const reason of ['changed', 'paused', 'expired', 'closed', 'ok']) {
+    const restarted = harness({ session: h.sessionData });
+    const { chrome } = restarted;
+    chrome.webNavigation.getFrame = async () =>
+      reason === 'closed'
+        ? null
+        : { ...source, documentId: reason === 'changed' ? 'different' : 'original' };
+    if (reason === 'paused') restarted.localData.settings.enabled = false;
+    if (reason === 'expired') restarted.sessionData['cliReturn:99'].expires = 0;
+    const loads = [];
+    chrome.tabs.reload = async (id) => loads.push(id);
+    chrome.tabs.get = async () => ({ active: false });
+    const complete = (tabId, frameId = 0) =>
+      chrome.webNavigation.onCompleted.emit({ tabId, frameId, url });
+    await complete(45);
+    await complete(99, 1);
+    assert.deepEqual(loads, []);
+    await complete(99);
+    await complete(99);
+    assert.deepEqual(loads, reason === 'ok' ? [1] : [], reason);
+  }
+});
+
+test('failed portal navigation leaves no pending CLI return', async () => {
+  const h = harness({ updateError: 'Navigation failed' });
+  h.chrome.webNavigation.getFrame = async () => ({ url: cliUrl, documentId: 'original' });
+  assert.equal((await redirect(h, { newTab: true, resumeCli: true })).success, false);
+  assert.equal(h.sessionData['cliReturn:99'], undefined);
+});
+
+test('recognizes the regional CLI redirects and final global sign-in page', () => {
+  const { signInKind } = harness().api;
+  for (const path of ['/v1/sessions', '/oauth']) {
+    assert.equal(signInKind(cliUrl.replace('/v1/authorize', path)), 'cli');
+  }
+  const landing = new URL(cliUrl);
+  landing.hostname = 'signin.aws.amazon.com';
+  landing.pathname = '/signin';
+  landing.searchParams.delete('response_type');
+  landing.searchParams.set('oauth_region', 'us-east-1');
+  assert.equal(signInKind(landing.href), 'cli');
+  landing.searchParams.set('oauth_region', 'eu-west-1');
+  assert.notEqual(signInKind(landing.href), 'cli');
+});
+
+test('automatic return requires a matching CLI request, default account and unchanged tab', async () => {
+  const start = cliUrl + '&code_challenge=test';
+  const landing = new URL(start);
+  landing.hostname = 'signin.aws.amazon.com';
+  landing.pathname = '/signin';
+  landing.searchParams.delete('response_type');
+  landing.searchParams.set('oauth_region', 'us-east-1');
+  for (const reason of ['prompt', 'mismatch', 'paused', 'away', 'ok']) {
+    const h = harness({
+      settings: {
+        ...settings,
+        fallbackBehavior: reason === 'prompt' ? 'prompt' : 'default',
+        defaultAccountId: id,
+        enabled: reason !== 'paused',
+      },
+    });
+    const before = (url) =>
+      h.chrome.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url });
+    const done = (tabId, url) =>
+      h.chrome.webNavigation.onCompleted.emit({ tabId, frameId: 0, url });
+    await before(start);
+    const page =
+      reason === 'mismatch' ? landing.href.replace('private-state', 'another-state') : landing.href;
+    await before(page);
+    await done(1, page);
+    const opens = reason === 'ok' || reason === 'away';
+    assert.equal(h.created.length, opens ? 1 : 0, reason);
+    if (reason === 'away') await before('https://example.org/');
+    h.chrome.tabs.get = async () => ({ active: true });
+    await done(99, 'https://console.aws.amazon.com/');
+    await done(99, 'https://console.aws.amazon.com/');
+    assert.equal(
+      h.navigations.filter((n) => n.url === start).length,
+      reason === 'ok' ? 1 : 0,
+      reason,
+    );
+    assert.ok(!JSON.stringify(h.writes).includes('private-state'));
+  }
+});
+
+test('WebKit can report the initial CLI URL at completion or skip the first event', async () => {
+  for (const path of ['/v1/authorize', '/v1/sessions', '/oauth']) {
+    const h = harness({
+      settings: { ...settings, fallbackBehavior: 'default', defaultAccountId: id },
+    });
+    const url = cliUrl.replace('/v1/authorize', path) + '&code_challenge=test';
+    const done = () => h.chrome.webNavigation.onCompleted.emit({ tabId: 1, frameId: 0, url });
+    await Promise.all([done(), done()]);
+    assert.equal(h.created.length, 1, path);
+    assert.ok(!JSON.stringify(h.writes).includes('private-state'));
+  }
+});
