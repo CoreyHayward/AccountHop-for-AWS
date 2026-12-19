@@ -677,3 +677,52 @@ test('popup shows a matching account name when AWS only exposes its navigation l
   await popup.reload();
   await expect(popup.locator('#currentAccountName')).toHaveText('Account unavailable');
 });
+
+test('CLI sign-in opens the portal separately and reloads the same request once', async ({
+  extension,
+}) => {
+  const { context, worker } = extension;
+  const source = await context.newPage();
+  const origin = 'https://us-east-1.signin.aws.amazon.com';
+  const request =
+    origin +
+    '/v1/authorize?' +
+    new URLSearchParams({
+      response_type: 'code',
+      client_id: 'arn:aws:signin:::devtools/cross-device',
+      redirect_uri: origin + '/v1/sessions/confirmation',
+      state: 'test-state',
+      code_challenge: 'test-challenge',
+    });
+  let loads = 0;
+  source.on('request', (r) => {
+    if (r.url() === request) loads++;
+  });
+  await source.goto(request);
+  const tabId = await worker.evaluate(
+    async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0].id,
+  );
+  const popup = await context.newPage();
+  // A tab-hosted popup doesn't receive activeTab like a toolbar click does.
+  await popup.addInitScript(
+    ({ id, url }) => {
+      chrome.tabs.query = async () => [{ id, url }];
+    },
+    { id: tabId, url: request },
+  );
+  await popup.goto(extension.url + '/popup/popup.html');
+  await expect(popup.locator('#pageContext')).toContainText('CLI request');
+  const opened = context.waitForEvent('page');
+  await popup.getByRole('button', { name: /Production/ }).click();
+  const portal = await opened;
+  await portal.waitForURL('https://company.awsapps.com/**');
+  expect(portal.url()).not.toContain('test-state');
+  expect(
+    await worker.evaluate(async () => JSON.stringify(await chrome.storage.session.get(null))),
+  ).not.toContain('test-challenge');
+  await portal.goto('https://console.aws.amazon.com/');
+  await expect.poll(() => loads).toBe(2);
+  await portal.reload();
+  await expect(source).toHaveURL(request);
+  expect(loads).toBe(2);
+});

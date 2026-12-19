@@ -158,3 +158,65 @@ test('default fallback keeps an unambiguous role override after reordering', asy
     assert.equal(params.get('role_name'), 'ReadOnly');
   }
 });
+
+const signin = 'https://us-east-1.signin.aws.amazon.com';
+const cliUrl =
+  signin +
+  '/v1/authorize?' +
+  new URLSearchParams({
+    client_id: 'arn:aws:signin:::devtools/cross-device',
+    response_type: 'code',
+    redirect_uri: signin + '/v1/sessions/confirmation',
+    state: 'private-state',
+  });
+
+test('only AWS cross-device authorization with a matching callback can resume', () => {
+  const { signInKind } = harness().api;
+  assert.equal(signInKind(cliUrl), 'cli');
+  assert.equal(signInKind('https://signin.aws.amazon.com/signin?redirect=example'), 'signin');
+  for (const other of [
+    cliUrl.replace('https:', 'http:'),
+    cliUrl.replace('amazon.com', 'amazon.com.example.org'),
+    cliUrl.replace('cross-device', 'another-client'),
+    cliUrl.replace('confirmation', 'elsewhere'),
+    cliUrl.replace('response_type=code', 'response_type=token'),
+    cliUrl.replace('us-east-1', 'eu-west-1'),
+  ])
+    assert.equal(signInKind(other), null);
+});
+
+test('return is bound to the portal tab and original document, even across restarts', async () => {
+  const h = harness();
+  const source = { url: cliUrl, documentId: 'original' };
+  h.chrome.webNavigation.getFrame = async () => source;
+  assert.ok((await redirect(h, { newTab: true, resumeCli: true })).success);
+  assert.ok(!JSON.stringify(h.writes).includes('private-state'));
+  for (const reason of ['changed', 'paused', 'expired', 'closed', 'ok']) {
+    const restarted = harness({ session: h.sessionData });
+    const { chrome } = restarted;
+    chrome.webNavigation.getFrame = async () =>
+      reason === 'closed'
+        ? null
+        : { ...source, documentId: reason === 'changed' ? 'different' : 'original' };
+    if (reason === 'paused') restarted.localData.settings.enabled = false;
+    if (reason === 'expired') restarted.sessionData['cliReturn:99'].expires = 0;
+    const loads = [];
+    chrome.tabs.reload = async (id) => loads.push(id);
+    chrome.tabs.get = async () => ({ active: false });
+    const complete = (tabId, frameId = 0) =>
+      chrome.webNavigation.onCompleted.emit({ tabId, frameId, url });
+    await complete(45);
+    await complete(99, 1);
+    assert.deepEqual(loads, []);
+    await complete(99);
+    await complete(99);
+    assert.deepEqual(loads, reason === 'ok' ? [1] : [], reason);
+  }
+});
+
+test('failed portal navigation leaves no pending CLI return', async () => {
+  const h = harness({ updateError: 'Navigation failed' });
+  h.chrome.webNavigation.getFrame = async () => ({ url: cliUrl, documentId: 'original' });
+  assert.equal((await redirect(h, { newTab: true, resumeCli: true })).success, false);
+  assert.equal(h.sessionData['cliReturn:99'], undefined);
+});

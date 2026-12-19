@@ -53,7 +53,7 @@ function load({
   }
   const chrome = {
     storage: { local: area(localData, 'local'), session: area(sessionData, 'session'), onChanged },
-    webNavigation: { onBeforeNavigate: event() },
+    webNavigation: { onBeforeNavigate: event(), onCompleted: event() },
     tabs: {
       onRemoved: event(),
       update: async (tabId, options) => {

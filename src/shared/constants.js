@@ -125,3 +125,29 @@ AWSAutoLogin.getAccountChoices = function (mappings) {
       return true;
     });
 };
+
+// Classify locally. Sign-in query strings must never enter account detection or portal URLs.
+AWSAutoLogin.signInKind = function (value) {
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== 'https:' ||
+      url.port ||
+      url.username ||
+      url.password ||
+      !/^(?:[a-z0-9-]+\.)?signin\.aws\.amazon\.com$/.test(url.hostname)
+    )
+      return null;
+    const params = url.searchParams;
+    if (url.pathname === '/v1/authorize') {
+      return params.get('client_id') === 'arn:aws:signin:::devtools/cross-device' &&
+        params.get('response_type') === 'code' &&
+        params.get('redirect_uri') === url.origin + '/v1/sessions/confirmation'
+        ? 'cli'
+        : null;
+    }
+    return ['/', '/signin', '/signin/'].includes(url.pathname) ? 'signin' : null;
+  } catch {
+    return null;
+  }
+};

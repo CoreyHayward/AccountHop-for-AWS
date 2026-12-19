@@ -144,8 +144,28 @@ async function handleRedirectWithAccount(message, sender) {
     throw new Error('Choose a valid AWS account and console URL.');
   const extensionPage = !sender.tab || sender.url?.startsWith(chrome.runtime.getURL(''));
   if (message.newTab && extensionPage) {
+    const source = message.resumeCli
+      ? await chrome.webNavigation.getFrame({ tabId: message.tabId, frameId: 0 })
+      : null;
+    if (message.resumeCli && AWSAutoLogin.signInKind(source?.url) !== 'cli')
+      throw new Error('The CLI request changed. Reopen AccountHop on the authorization page.');
     const tab = await chrome.tabs.create({ url: 'about:blank' });
-    await redirectTab(settings, tab.id, url, accountId, roleName);
+    // Document IDs survive worker restarts and avoid storing OAuth parameters.
+    if (source?.documentId) {
+      await chrome.storage.session.set({
+        [returnKey(tab.id)]: {
+          tabId: message.tabId,
+          documentId: source.documentId,
+          expires: Date.now() + LOOP_TTL_MS,
+        },
+      });
+    }
+    try {
+      await redirectTab(settings, tab.id, url, accountId, roleName);
+    } catch (error) {
+      await chrome.storage.session.remove(returnKey(tab.id));
+      throw error;
+    }
   } else {
     const tabId = extensionPage ? message.tabId : sender.tab.id;
     if (!Number.isInteger(tabId) || tabId < 0)
@@ -252,7 +272,36 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       await Promise.all([
         saveRedirectLog(redirectLog),
         chrome.storage.session.remove(promptKey(tabId)),
+        chrome.storage.session.remove(returnKey(tabId)),
       ]);
     })
     .catch((error) => console.error('[AccountHop] Tab cleanup failed:', error));
 });
+
+function returnKey(tabId) {
+  return `cliReturn:${tabId}`;
+}
+
+async function resumeCli({ tabId, frameId, url }) {
+  if (frameId !== 0 || !isAwsConsoleUrl(url)) return;
+  const key = returnKey(tabId);
+  const pending = (await chrome.storage.session.get(key))[key];
+  if (!pending) return;
+  await chrome.storage.session.remove(key);
+  const settings = await getSettings();
+  if (!settings.enabled || !isConfigured(settings) || pending.expires <= Date.now()) return;
+  const source = await chrome.webNavigation.getFrame({ tabId: pending.tabId, frameId: 0 });
+  if (source?.documentId !== pending.documentId || AWSAutoLogin.signInKind(source.url) !== 'cli')
+    return;
+  await chrome.tabs.reload(pending.tabId);
+  if ((await chrome.tabs.get(tabId)).active)
+    await chrome.tabs.update(pending.tabId, { active: true });
+}
+
+chrome.webNavigation.onCompleted.addListener(
+  (details) =>
+    resumeCli(details).catch(() => {
+      // Either tab may have closed while the user was signing in.
+    }),
+  { url: [{ hostEquals: 'console.aws.amazon.com' }, { hostSuffix: '.console.aws.amazon.com' }] },
+);

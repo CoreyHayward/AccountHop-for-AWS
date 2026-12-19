@@ -58,6 +58,16 @@ Import again to refresh portal names. Your custom names, keyword rules, role ove
 
 Browsing history can suggest an account, but suggestions always ask you to choose. Only an explicit account ID in the URL or an unambiguous keyword rule triggers automatic switching.
 
+## AWS sign-in and CLI requests
+
+On an AWS sign-in page, open the AccountHop toolbar popup and choose an account. AccountHop opens your configured portal in a separate tab and leaves the sign-in page alone.
+
+For an AWS CLI `aws login --remote` cross-device request at `/v1/authorize`, choose an account from the popup **while the request is open**. Finish SSO in the new tab. When the console loads there, AccountHop reloads the original request once so AWS can use the console session. Check the account and approve only requests you initiated. AccountHop never approves a request or reads the resulting code.
+
+The automatic return requires Chrome 106+ document IDs and stops after five minutes, if you navigate away, or if AccountHop is paused. If AWS has already redirected to a separate sign-in page, or the browser lacks document IDs, return to your CLI link manually. Generate a new request if it expired. Standard `aws sso login` uses its own flow and is unaffected.
+
+The portal receives the console home URL. The extension keeps only the source tab and document IDs and a deadline for the return in session storage. It does not save or forward the authorization URL.
+
 ## Privacy
 
 Settings, accounts, and browsing context stay in local Chrome storage. AccountHop sends your chosen account ID, role, and console destination to your configured AWS access portal when you switch. It sends no analytics and loads no remote images. It uses AWS domain permissions and temporary access to the current tab when you open the popup; it does not request the broad `tabs` permission.
