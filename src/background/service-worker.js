@@ -363,7 +363,11 @@ chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
 });
 
 async function openCliPortal({ tabId, frameId, url }) {
-  if (frameId !== 0 || !url.startsWith('https://signin.aws.amazon.com/signin?')) return;
+  if (frameId !== 0) return;
+  const page = new URL(url);
+  const chooser = page.pathname === '/v1/sessions';
+  const globalForm = page.hostname === 'signin.aws.amazon.com' && page.pathname === '/signin';
+  if (!chooser && !globalForm) return;
   const request = cliRequests.get(tabId);
   if (!matchesRequest(request, url) || request.started) return;
   const settings = await getSettings();
@@ -395,5 +399,10 @@ async function openCliPortal({ tabId, frameId, url }) {
 chrome.webNavigation.onCompleted.addListener(
   (details) =>
     openCliPortal(details).catch(() => console.warn('[AccountHop] Could not open CLI portal.')),
-  { url: [{ hostEquals: 'signin.aws.amazon.com', pathEquals: '/signin' }] },
+  {
+    url: [
+      { hostEquals: 'signin.aws.amazon.com', pathEquals: '/signin' },
+      { hostSuffix: '.signin.aws.amazon.com', pathEquals: '/v1/sessions' },
+    ],
+  },
 );

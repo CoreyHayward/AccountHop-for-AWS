@@ -727,58 +727,60 @@ test('CLI sign-in opens the portal separately and reloads the same request once'
   expect(loads).toBe(2);
 });
 
-test('default account opens SSO once after AWS redirects a CLI request to global sign-in', async ({
-  extension,
-}) => {
-  const { context, worker } = extension;
-  await worker.evaluate(async () => {
-    const { settings } = await chrome.storage.local.get('settings');
-    await chrome.storage.local.set({
-      settings: { ...settings, fallbackBehavior: 'default', defaultAccountId: '123456789012' },
+for (const stage of ['session chooser', 'global sign-in']) {
+  test(`default account opens SSO once at the CLI ${stage}`, async ({ extension }) => {
+    const { context, worker } = extension;
+    await worker.evaluate(async () => {
+      const { settings } = await chrome.storage.local.get('settings');
+      await chrome.storage.local.set({
+        settings: { ...settings, fallbackBehavior: 'default', defaultAccountId: '123456789012' },
+      });
     });
+    const source = await context.newPage();
+    const origin = 'https://us-east-1.signin.aws.amazon.com';
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: 'arn:aws:signin:::devtools/cross-device',
+      redirect_uri: origin + '/v1/sessions/confirmation',
+      state: 'test-state',
+      code_challenge: 'test-challenge',
+    });
+    const request = origin + '/v1/authorize?' + params;
+    const sessions = origin + '/v1/sessions?' + params;
+    const oauth = origin + '/oauth?' + params;
+    params.delete('response_type');
+    params.set('oauth_region', 'us-east-1');
+    params.set('page', 'resolve');
+    const landing = 'https://signin.aws.amazon.com/signin?' + params;
+    const redirects = new Map([
+      [request, sessions],
+      [sessions, oauth],
+      [oauth, landing],
+    ]);
+    if (stage === 'session chooser') redirects.delete(sessions);
+    const expected = stage === 'session chooser' ? sessions : landing;
+    let visits = 0;
+    await source.route('**/*', (route) => {
+      const url = route.request().url();
+      if (url === request) visits++;
+      const location = redirects.get(url);
+      return location
+        ? route.fulfill({
+            contentType: 'text/html',
+            body: '<script>location.replace(' + JSON.stringify(location) + ')</script>',
+          })
+        : route.fallback();
+    });
+    await source.goto(request);
+    await expect(source).toHaveURL(expected);
+    const portals = () =>
+      context.pages().filter((p) => p.url().startsWith('https://company.awsapps.com/'));
+    await expect.poll(() => portals().length).toBe(1);
+    expect(portals()[0].url()).toContain('role_name=ReadOnly');
+    expect(portals()[0].url()).not.toContain('test-state');
+    await portals()[0].goto('https://console.aws.amazon.com/');
+    await expect.poll(() => visits).toBe(2);
+    await expect(source).toHaveURL(expected);
+    expect(portals()).toHaveLength(0);
   });
-  const source = await context.newPage();
-  const origin = 'https://us-east-1.signin.aws.amazon.com';
-  const params = new URLSearchParams({
-    response_type: 'code',
-    client_id: 'arn:aws:signin:::devtools/cross-device',
-    redirect_uri: origin + '/v1/sessions/confirmation',
-    state: 'test-state',
-    code_challenge: 'test-challenge',
-  });
-  const request = origin + '/v1/authorize?' + params;
-  const sessions = origin + '/v1/sessions?' + params;
-  const oauth = origin + '/oauth?' + params;
-  params.delete('response_type');
-  params.set('oauth_region', 'us-east-1');
-  params.set('page', 'resolve');
-  const landing = 'https://signin.aws.amazon.com/signin?' + params;
-  const redirects = new Map([
-    [request, sessions],
-    [sessions, oauth],
-    [oauth, landing],
-  ]);
-  let visits = 0;
-  await source.route('**/*', (route) => {
-    const url = route.request().url();
-    if (url === request) visits++;
-    const location = redirects.get(url);
-    return location
-      ? route.fulfill({
-          contentType: 'text/html',
-          body: '<script>location.replace(' + JSON.stringify(location) + ')</script>',
-        })
-      : route.fallback();
-  });
-  await source.goto(request);
-  await expect(source).toHaveURL(landing);
-  const portals = () =>
-    context.pages().filter((p) => p.url().startsWith('https://company.awsapps.com/'));
-  await expect.poll(() => portals().length).toBe(1);
-  expect(portals()[0].url()).toContain('role_name=ReadOnly');
-  expect(portals()[0].url()).not.toContain('test-state');
-  await portals()[0].goto('https://console.aws.amazon.com/');
-  await expect.poll(() => visits).toBe(2);
-  await expect(source).toHaveURL(landing);
-  expect(portals()).toHaveLength(0);
-});
+}
