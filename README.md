@@ -62,11 +62,11 @@ Browsing history can suggest an account, but suggestions always ask you to choos
 
 On an AWS sign-in page, open the AccountHop toolbar popup and choose an account. AccountHop opens your configured portal in a separate tab and leaves the sign-in page alone.
 
-For an AWS CLI `aws login --remote` cross-device request at `/v1/authorize`, choose an account from the popup **while the request is open**. Finish SSO in the new tab. When the console loads there, AccountHop reloads the original request once so AWS can use the console session. Check the account and approve only requests you initiated. AccountHop never approves a request or reads the resulting code.
+With **Use default account** selected, AccountHop can also handle an AWS CLI `aws login --remote` request that redirects to the global AWS sign-in form. It opens your default account through SSO when the form matches the original regional request. When the console loads, it returns to the original CLI URL once. Check the account and approve only requests you initiated. AccountHop never approves a request or reads the resulting code.
 
-The automatic return requires Chrome 106+ document IDs and stops after five minutes, if you navigate away, or if AccountHop is paused. If AWS has already redirected to a separate sign-in page, or the browser lacks document IDs, return to your CLI link manually. Generate a new request if it expired. Standard `aws sso login` uses its own flow and is unaffected.
+This automatic return keeps the original URL in worker memory for up to five minutes. It is never written to storage or sent to the portal. Navigating away or losing the worker cancels the return. If the browser suspended the worker during MFA, reopen the original CLI link after SSO. Generate a fresh request if it expired.
 
-The portal receives the console home URL. The extension keeps only the source tab and document IDs and a deadline for the return in session storage. It does not save or forward the authorization URL.
+You can also select an account manually in the popup while the CLI request is open. This reloads the current authorization page once after the console loads on browsers supporting Chrome 106+ document IDs. The manual return stores only tab and document IDs and a deadline in session storage. Standard `aws sso login` uses its own flow and is unaffected.
 
 ## Privacy
 

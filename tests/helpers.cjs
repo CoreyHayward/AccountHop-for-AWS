@@ -73,6 +73,7 @@ function load({
     chrome,
     URL,
     URLSearchParams,
+    setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
     console: { error: (...args) => errors.push(args) },
     Date,
   });

@@ -263,6 +263,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   latestNavigations.delete(tabId);
+  cliRequests.delete(tabId);
   Promise.resolve()
     .then(async () => {
       await hydratedPromise;
@@ -284,6 +285,26 @@ function returnKey(tabId) {
 
 async function resumeCli({ tabId, frameId, url }) {
   if (frameId !== 0 || !isAwsConsoleUrl(url)) return;
+  for (const [sourceId, request] of cliRequests) {
+    if (request.portalTab !== tabId) continue;
+    delete request.portalTab;
+    const settings = await getSettings();
+    if (
+      settings.enabled &&
+      isConfigured(settings) &&
+      settings.fallbackBehavior === 'default' &&
+      cliRequests.get(sourceId) === request &&
+      request.expires > Date.now()
+    ) {
+      const active = (await chrome.tabs.get(tabId)).active;
+      if (cliRequests.get(sourceId) === request)
+        await chrome.tabs.update(sourceId, {
+          url: request.url.href,
+          ...(active ? { active: true } : {}),
+        });
+    }
+    return;
+  }
   const key = returnKey(tabId);
   const pending = (await chrome.storage.session.get(key))[key];
   if (!pending) return;
@@ -304,4 +325,75 @@ chrome.webNavigation.onCompleted.addListener(
       // Either tab may have closed while the user was signing in.
     }),
   { url: [{ hostEquals: 'console.aws.amazon.com' }, { hostSuffix: '.console.aws.amazon.com' }] },
+);
+
+// AWS can redirect through /v1/sessions and /oauth before showing the global
+// sign-in page. Keep the original URL in worker memory only, never in the
+// redirect log or the portal URL. Losing the worker cancels automatic replay.
+const cliRequests = new Map();
+
+function matchesRequest(request, url) {
+  if (!request || request.expires <= Date.now() || AWSAutoLogin.signInKind(url) !== 'cli')
+    return false;
+  const params = new URL(url).searchParams;
+  return ['state', 'code_challenge', 'redirect_uri'].every(
+    (key) => params.get(key) && params.get(key) === request.url.searchParams.get(key),
+  );
+}
+
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+  if (frameId !== 0) return;
+  const request = cliRequests.get(tabId);
+  if (
+    !request &&
+    !/^https:\/\/[a-z0-9-]+\.signin\.aws\.amazon\.com\/v1\/(authorize|sessions)\?/.test(url)
+  )
+    return;
+  if (matchesRequest(request, url)) return;
+  cliRequests.delete(tabId);
+  if (AWSAutoLogin.signInKind(url) !== 'cli') return;
+  const start = new URL(url);
+  if (!['/v1/authorize', '/v1/sessions'].includes(start.pathname)) return;
+  const pending = { url: start, expires: Date.now() + LOOP_TTL_MS };
+  if (!matchesRequest(pending, url)) return;
+  cliRequests.set(tabId, pending);
+  setTimeout(() => {
+    if (cliRequests.get(tabId) === pending) cliRequests.delete(tabId);
+  }, LOOP_TTL_MS);
+});
+
+async function openCliPortal({ tabId, frameId, url }) {
+  if (frameId !== 0 || !url.startsWith('https://signin.aws.amazon.com/signin?')) return;
+  const request = cliRequests.get(tabId);
+  if (!matchesRequest(request, url) || request.started) return;
+  const settings = await getSettings();
+  const id = settings.defaultAccountId;
+  if (
+    !settings.enabled ||
+    !isConfigured(settings) ||
+    settings.fallbackBehavior !== 'default' ||
+    !isValidAccountId(id)
+  )
+    return;
+  const roles = new Set(
+    settings.accountMappings
+      .filter((m) => m.accountId === id)
+      .map((m) => m.roleName || settings.roleName),
+  );
+  if (roles.size > 1 || request.started || cliRequests.get(tabId) !== request) return;
+  request.started = true;
+  const tab = await chrome.tabs.create({ url: 'about:blank' });
+  request.portalTab = tab.id;
+  try {
+    await redirectTab(settings, tab.id, 'https://console.aws.amazon.com/', id, [...roles][0]);
+  } catch (error) {
+    delete request.portalTab;
+    throw error;
+  }
+}
+
+chrome.webNavigation.onCompleted.addListener(
+  (details) =>
+    openCliPortal(details).catch(() => console.warn('[AccountHop] Could not open CLI portal.')),
+  { url: [{ hostEquals: 'signin.aws.amazon.com', pathEquals: '/signin' }] },
 );

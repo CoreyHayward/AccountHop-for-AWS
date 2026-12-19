@@ -220,3 +220,58 @@ test('failed portal navigation leaves no pending CLI return', async () => {
   assert.equal((await redirect(h, { newTab: true, resumeCli: true })).success, false);
   assert.equal(h.sessionData['cliReturn:99'], undefined);
 });
+
+test('recognizes the regional CLI redirects and final global sign-in page', () => {
+  const { signInKind } = harness().api;
+  for (const path of ['/v1/sessions', '/oauth']) {
+    assert.equal(signInKind(cliUrl.replace('/v1/authorize', path)), 'cli');
+  }
+  const landing = new URL(cliUrl);
+  landing.hostname = 'signin.aws.amazon.com';
+  landing.pathname = '/signin';
+  landing.searchParams.delete('response_type');
+  landing.searchParams.set('oauth_region', 'us-east-1');
+  assert.equal(signInKind(landing.href), 'cli');
+  landing.searchParams.set('oauth_region', 'eu-west-1');
+  assert.notEqual(signInKind(landing.href), 'cli');
+});
+
+test('automatic return requires a matching CLI request, default account and unchanged tab', async () => {
+  const start = cliUrl + '&code_challenge=test';
+  const landing = new URL(start);
+  landing.hostname = 'signin.aws.amazon.com';
+  landing.pathname = '/signin';
+  landing.searchParams.delete('response_type');
+  landing.searchParams.set('oauth_region', 'us-east-1');
+  for (const reason of ['prompt', 'mismatch', 'paused', 'away', 'ok']) {
+    const h = harness({
+      settings: {
+        ...settings,
+        fallbackBehavior: reason === 'prompt' ? 'prompt' : 'default',
+        defaultAccountId: id,
+        enabled: reason !== 'paused',
+      },
+    });
+    const before = (url) =>
+      h.chrome.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url });
+    const done = (tabId, url) =>
+      h.chrome.webNavigation.onCompleted.emit({ tabId, frameId: 0, url });
+    await before(start);
+    const page =
+      reason === 'mismatch' ? landing.href.replace('private-state', 'another-state') : landing.href;
+    await before(page);
+    await done(1, page);
+    const opens = reason === 'ok' || reason === 'away';
+    assert.equal(h.created.length, opens ? 1 : 0, reason);
+    if (reason === 'away') await before('https://example.org/');
+    h.chrome.tabs.get = async () => ({ active: true });
+    await done(99, 'https://console.aws.amazon.com/');
+    await done(99, 'https://console.aws.amazon.com/');
+    assert.equal(
+      h.navigations.filter((n) => n.url === start).length,
+      reason === 'ok' ? 1 : 0,
+      reason,
+    );
+    assert.ok(!JSON.stringify(h.writes).includes('private-state'));
+  }
+});
