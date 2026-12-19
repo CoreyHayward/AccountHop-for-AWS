@@ -275,3 +275,16 @@ test('automatic return requires a matching CLI request, default account and unch
     assert.ok(!JSON.stringify(h.writes).includes('private-state'));
   }
 });
+
+test('WebKit can report the initial CLI URL at completion or skip the first event', async () => {
+  for (const path of ['/v1/authorize', '/v1/sessions', '/oauth']) {
+    const h = harness({
+      settings: { ...settings, fallbackBehavior: 'default', defaultAccountId: id },
+    });
+    const url = cliUrl.replace('/v1/authorize', path) + '&code_challenge=test';
+    const done = () => h.chrome.webNavigation.onCompleted.emit({ tabId: 1, frameId: 0, url });
+    await Promise.all([done(), done()]);
+    assert.equal(h.created.length, 1, path);
+    assert.ok(!JSON.stringify(h.writes).includes('private-state'));
+  }
+});

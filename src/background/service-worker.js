@@ -341,34 +341,35 @@ function matchesRequest(request, url) {
   );
 }
 
-chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
-  if (frameId !== 0) return;
-  const request = cliRequests.get(tabId);
-  if (
-    !request &&
-    !/^https:\/\/[a-z0-9-]+\.signin\.aws\.amazon\.com\/v1\/(authorize|sessions)\?/.test(url)
-  )
-    return;
-  if (matchesRequest(request, url)) return;
-  cliRequests.delete(tabId);
+const regionalCliPaths = ['/v1/authorize', '/v1/sessions', '/oauth'];
+
+function rememberCli(tabId, url) {
   if (AWSAutoLogin.signInKind(url) !== 'cli') return;
   const start = new URL(url);
-  if (!['/v1/authorize', '/v1/sessions'].includes(start.pathname)) return;
+  if (!regionalCliPaths.includes(start.pathname)) return;
   const pending = { url: start, expires: Date.now() + LOOP_TTL_MS };
   if (!matchesRequest(pending, url)) return;
   cliRequests.set(tabId, pending);
   setTimeout(() => {
     if (cliRequests.get(tabId) === pending) cliRequests.delete(tabId);
   }, LOOP_TTL_MS);
+  return pending;
+}
+
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+  if (frameId !== 0) return;
+  const request = cliRequests.get(tabId);
+  if (matchesRequest(request, url)) return;
+  cliRequests.delete(tabId);
+  if (url.startsWith('https://') && url.includes('.signin.aws.amazon.com/'))
+    rememberCli(tabId, url);
 });
 
 async function openCliPortal({ tabId, frameId, url }) {
   if (frameId !== 0) return;
-  const page = new URL(url);
-  const chooser = page.pathname === '/v1/sessions';
-  const globalForm = page.hostname === 'signin.aws.amazon.com' && page.pathname === '/signin';
-  if (!chooser && !globalForm) return;
-  const request = cliRequests.get(tabId);
+  // WebKit can report the initial URL on completion after a redirect.
+  // Never synthesize an authorization URL from the global sign-in form.
+  const request = cliRequests.get(tabId) ?? rememberCli(tabId, url);
   if (!matchesRequest(request, url) || request.started) return;
   const settings = await getSettings();
   const id = settings.defaultAccountId;
@@ -402,7 +403,10 @@ chrome.webNavigation.onCompleted.addListener(
   {
     url: [
       { hostEquals: 'signin.aws.amazon.com', pathEquals: '/signin' },
-      { hostSuffix: '.signin.aws.amazon.com', pathEquals: '/v1/sessions' },
+      ...regionalCliPaths.map((pathEquals) => ({
+        hostSuffix: '.signin.aws.amazon.com',
+        pathEquals,
+      })),
     ],
   },
 );
